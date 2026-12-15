@@ -80,6 +80,25 @@ obs$.subscribe(subscriberOf((x) => console.log(x)));
 
 ```
 
+### Unsubscribe from a stream
+
+`subscribe()` returns a subscription. Call `unsubscribe()` to stop receiving
+notifications through that subscription. Calling it more than once is safe and
+does not call the observer's `complete` callback.
+
+```ts
+const updates$ = mutable<number>();
+const subscription = updates$.subscribe((value) => console.log(value));
+updates$.next(1); // logs 1
+subscription.unsubscribe();
+updates$.next(2); // no notification
+console.log(subscription.closed); // true
+```
+
+Unsubscribing does not close the source or cancel the underlying work of a
+promise. Close a fork with `fork$.close()` to detach it from its source and
+complete its live subscribers and descendant forks, without closing the source.
+
 ## How To Use MutableObservables
 
 `MutableObservable` simply extends `Observable`. All of the previous sections also apply to `MutableObservable`.
