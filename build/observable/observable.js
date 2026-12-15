@@ -1,3 +1,18 @@
+var __extends = (this && this.__extends) || (function () {
+    var extendStatics = function (d, b) {
+        extendStatics = Object.setPrototypeOf ||
+            ({ __proto__: [] } instanceof Array && function (d, b) { d.__proto__ = b; }) ||
+            function (d, b) { for (var p in b) if (Object.prototype.hasOwnProperty.call(b, p)) d[p] = b[p]; };
+        return extendStatics(d, b);
+    };
+    return function (d, b) {
+        if (typeof b !== "function" && b !== null)
+            throw new TypeError("Class extends value " + String(b) + " is not a constructor or null");
+        extendStatics(d, b);
+        function __() { this.constructor = d; }
+        d.prototype = b === null ? Object.create(b) : (__.prototype = b.prototype, new __());
+    };
+})();
 var __spreadArray = (this && this.__spreadArray) || function (to, from, pack) {
     if (pack || arguments.length === 2) for (var i = 0, l = from.length, ar; i < l; i++) {
         if (ar || !(i in from)) {
@@ -10,6 +25,14 @@ var __spreadArray = (this && this.__spreadArray) || function (to, from, pack) {
 import { filterNonFunctions, isFunction } from "../helpers/function.helper";
 import { OperationResult, OperationResultFlag, } from "../models/operator";
 import { isInstanceOfSubscriber, subscriberOf, Subscription, } from "../models/subscription";
+var streamOperator = Symbol("FleuveJS stream operator");
+export function asStreamOperator(operation) {
+    var _a;
+    return Object.assign(operation, (_a = {}, _a[streamOperator] = operation, _a));
+}
+function isStreamOperator(operation) {
+    return typeof operation[streamOperator] === "function";
+}
 var Observable = /** @class */ (function () {
     function Observable() {
         var initialSequence = [];
@@ -44,6 +67,33 @@ var Observable = /** @class */ (function () {
         configurable: true
     });
     Observable.prototype.pipe = function () {
+        var _this = this;
+        var operations = [];
+        for (var _i = 0; _i < arguments.length; _i++) {
+            operations[_i] = arguments[_i];
+        }
+        if (!operations.some(isStreamOperator)) {
+            return this.pipeValues.apply(this, operations);
+        }
+        // Synchronous-only pipelines keep their legacy behavior. A mixed pipeline
+        // stays connected to the live source, including its initial value(s).
+        var current = new ConnectedObservable(function (observer) { return _this.subscribe(observer); });
+        var values = [];
+        for (var _a = 0, operations_1 = operations; _a < operations_1.length; _a++) {
+            var operation = operations_1[_a];
+            if (isStreamOperator(operation)) {
+                if (values.length)
+                    current = current.pipeValues.apply(current, values);
+                current = operation[streamOperator](current);
+                values = [];
+            }
+            else {
+                values.push(operation);
+            }
+        }
+        return values.length ? current.pipeValues.apply(current, values) : current;
+    };
+    Observable.prototype.pipeValues = function () {
         var operations = [];
         for (var _i = 0; _i < arguments.length; _i++) {
             operations[_i] = arguments[_i];
@@ -188,3 +238,79 @@ var Observable = /** @class */ (function () {
     return Observable;
 }());
 export { Observable };
+/** Attach only when observed, including when synchronous operators follow a task. */
+var ConnectedObservable = /** @class */ (function (_super) {
+    __extends(ConnectedObservable, _super);
+    function ConnectedObservable(connect) {
+        var _this = _super.call(this) || this;
+        _this.connect = connect;
+        _this._isComplete = false;
+        return _this;
+    }
+    ConnectedObservable.prototype.subscribe = function (subscriber) {
+        if (subscriber === void 0) { subscriber = function () { }; }
+        if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
+            throw new Error("Please provide either a function or a Subscriber");
+        }
+        return this.connect(isFunction(subscriber) ? subscriberOf(subscriber) : subscriber);
+    };
+    ConnectedObservable.prototype.pipeValues = function () {
+        var _this = this;
+        var operations = [];
+        for (var _i = 0; _i < arguments.length; _i++) {
+            operations[_i] = arguments[_i];
+        }
+        return new ConnectedObservable(function (observer) {
+            var upstream;
+            var subscription = new Subscription(function () { return upstream === null || upstream === void 0 ? void 0 : upstream.unsubscribe(); });
+            var finish = function () {
+                var _a;
+                if (subscription.closed)
+                    return;
+                subscription.unsubscribe();
+                (_a = observer.complete) === null || _a === void 0 ? void 0 : _a.call(observer);
+            };
+            var fail = function (failure) {
+                if (subscription.closed)
+                    return;
+                subscription.unsubscribe();
+                if (observer.error)
+                    observer.error(failure);
+                else
+                    throw failure;
+            };
+            try {
+                upstream = _this.subscribe({
+                    next: function (value) {
+                        var _a;
+                        if (subscription.closed)
+                            return;
+                        var result;
+                        try {
+                            result = _this._executeOperations(value, operations);
+                        }
+                        catch (failure) {
+                            fail(failure);
+                            return;
+                        }
+                        if (result.isMustStop())
+                            finish();
+                        else if (!result.isFilterNotMatched())
+                            (_a = observer.next) === null || _a === void 0 ? void 0 : _a.call(observer, result.value);
+                    },
+                    error: fail,
+                    complete: finish,
+                });
+                if (subscription.closed)
+                    upstream.unsubscribe();
+            }
+            catch (failure) {
+                subscription.unsubscribe();
+                throw failure;
+            }
+            return subscription;
+        });
+    };
+    return ConnectedObservable;
+}(Observable));
+export { ConnectedObservable };

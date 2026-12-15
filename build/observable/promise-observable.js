@@ -40,7 +40,7 @@ var PromiseObservable = /** @class */ (function (_super) {
         });
         return _this;
     }
-    PromiseObservable.prototype.pipe = function () {
+    PromiseObservable.prototype.pipeValues = function () {
         var operations = [];
         for (var _i = 0; _i < arguments.length; _i++) {
             operations[_i] = arguments[_i];
