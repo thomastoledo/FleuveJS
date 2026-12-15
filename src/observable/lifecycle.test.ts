@@ -165,6 +165,33 @@ describe("observable subscription lifecycle", () => {
     expect((stream as any)._subscribers).toHaveLength(0);
   });
 
+  it("surfaces an unhandled error even when subscribe is called without an observer", () => {
+    const failure = new Error("operator failed");
+    const stream = of(1).pipe(map(() => { throw failure; }));
+
+    expect(() => stream.subscribe()).toThrow(failure);
+  });
+
+  it("keeps a second promise observer active when the first unsubscribes", async () => {
+    let resolve!: (value: number) => void;
+    const source = new PromiseObservable(new Promise<number>((done) => {
+      resolve = done;
+    }));
+    const first = { next: jest.fn(), complete: jest.fn() };
+    const second = { next: jest.fn(), complete: jest.fn() };
+    source.subscribe(first).unsubscribe();
+    const active = source.subscribe(second);
+
+    resolve(42);
+    await new Promise<void>((done) => setTimeout(done, 0));
+
+    expect(first.next).not.toHaveBeenCalled();
+    expect(first.complete).not.toHaveBeenCalled();
+    expect(second.next.mock.calls).toEqual([[42]]);
+    expect(second.complete).toHaveBeenCalledTimes(1);
+    expect(active.closed).toBe(true);
+  });
+
   it("preserves error delivery before and after a promise-backed fork settles", async () => {
     const failure = new Error("promise failed");
     const source = new PromiseObservable<number>(Promise.reject(failure));
