@@ -258,6 +258,68 @@ doesn't go inside the synchronous `pipe`. You can still `pipe` the result.
 When the source completes, the result completes after the latest task settles.
 An upstream error or an error from the current task terminates the subscription.
 
+#### `exhaustLatest`
+
+For operations that should not overlap, such as autosave: let the current task
+finish and retain only the latest waiting input. If `A` is running and `B`,
+`C` and `D` arrive before it finishes, the operator runs `A` then `D`.
+Each subscription has its own queue. Completing the source drains the queue;
+unsubscribing drops the pending value and aborts active work that honors the
+signal. Already committed writes are not rolled back.
+
+```ts
+import { exhaustLatest, mutable } from "fleuvejs";
+
+const drafts = mutable<string>();
+const saved = exhaustLatest((draft: string) => {
+  localStorage.setItem("draft", draft);
+  return draft;
+})(drafts);
+
+const subscription = saved.subscribe({
+  next: (draft) => console.log("Saved", draft),
+  error: (error) => console.error("Save failed", error),
+});
+drafts.next("First draft", "Intermediate draft", "Final draft");
+```
+
+#### Functions, methods and browser storage
+
+Use `fromFunction(fn)` for a standalone function, or `observeMethod(receiver,
+receiver.method)` if it needs its original `this`. Only calls through the
+returned wrapper are observed; the original function or object is not patched.
+A Promise-returning method still returns and emits its original Promise.
+
+```ts
+import { exhaustLatest, indexedDBValue, localStorageValue, observeMethod } from "fleuvejs";
+
+const editor = {
+  prefix: "Draft: ",
+  format(text: string) { return this.prefix + text; },
+};
+const format = observeMethod(editor, editor.format);
+const local = localStorageValue("draft");
+format.subscribe((draft) => local.set(draft));
+local.changes.subscribe((draft) => console.log("Local draft", draft));
+format("chapter 1"); // Calls editor.format with the correct this and saves the result.
+
+// db is an already-open IDBDatabase with a "drafts" store using out-of-line keys.
+const stored = indexedDBValue<string>(db, "drafts", "current");
+const saved = exhaustLatest(async (draft: string, signal) => {
+  await stored.set(draft, signal);
+  return draft;
+})(format.asObservable());
+const saving = saved.subscribe({ error: console.error });
+format("chapter 2");
+```
+
+The storage adapters expose `read`, `refresh`, `set`, `remove` and `changes`.
+`read` reads without emitting; `refresh` reads and emits. `changes` listens to
+this adapter's successful writes/removals and explicit refreshes, not writes
+made elsewhere or in another tab. The IndexedDB adapter emits only once its
+transaction commits. Pass the operator's signal to cancel an active transaction;
+completed writes cannot be undone. The adapter does not create, migrate, or close the database.
+
 #### `filter`
 
 ```ts
