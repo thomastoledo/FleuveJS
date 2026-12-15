@@ -1,470 +1,340 @@
 # FleuveJS
 
-![logo](https://raw.githubusercontent.com/nugetchar/FleuveJS/main/logo.png)
+**Small reactive streams for browser apps.** Turn values, function calls and user events into streams. Compose synchronous transforms and cancellable work with one `pipe()`. Bind the result to the native DOM or save it in browser storage.
 
-A simple Observable Utility library.
+FleuveJS is not a drop-in RxJS replacement or a full UI framework. There is no virtual DOM, template compiler, router or SSR renderer. The useful unit is a small flow you can follow from input to output.
 
-## Why?
-Observable is called that way because of the philosophy behind: every Observable is a data stream, potentially infinite.
-You can add your own data to the Observable, and everyone on the Observable will be notified.
+- [Try the current branch](#try-the-current-branch)
+- [Streams and subscriptions](#streams-and-subscriptions)
+- [Compose with one pipe](#compose-with-one-pipe)
+- [Functions and methods](#functions-and-methods)
+- [Browser storage](#browser-storage)
+- [Reactive DOM and Shadow DOM](#reactive-dom-and-shadow-dom)
+- [Complete example: offline notes](#complete-example-offline-notes)
+- [Operator reference](#operator-reference)
+- [Development and limitations](#development-and-limitations)
 
-You can also add some pipeline to the Observable, so what you receive has been processed in a convenient way before.
+## Try the current branch
 
-You can bind an Observable behavior to the user's behavior.
+The features described here are on the `feature/unified-pipe` development branch, not in the currently published npm release. For the examples below, use the browser ES module included in the repository. You don't need npm or a build step to run it.
 
-An Observable can be forked into multiple other Observables: each Observable child will dispatch some data everytime their parent dispatch some data. You can also close your stream of data, and everyone will know the Observable is complete.
+```sh
+git clone --branch feature/unified-pipe https://github.com/thomastoledo/FleuveJS.git
+cd FleuveJS
+python3 -m http.server 8000
+```
 
-In short:
-- potentially infinite source of data;
-- cascading Observables by forking a data stream;
-- data pre-processing;
-- aims to allow practically anything as a source of data: a function execution, a user's action, a scalar value, a websocket...
+Save the following as `demo.html` at the repository root and go to <http://localhost:8000/demo.html>:
 
-Any contribution and / or feedback is welcome!
+```html
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <title>Try FleuveJS</title>
+  <div id="app"></div>
+  <script type="module">
+    import { mount, mutable } from "./bundle/observable.bundle.js";
 
-## Installation
-`npm i fleuvejs`
+    const count = mutable(0);
+    let value = 0;
 
-Or, if you'd prefer to work on a vanilla project:
+    const view = mount(document.querySelector("#app"), ui => {
+      const button = ui.element("button", "Count: ", ui.text(count));
+      ui.on(button, "click", () => count.next(++value));
+      return button;
+    }, { shadow: true });
+
+    window.addEventListener("pagehide", event => {
+      if (!event.persisted) view.unmount();
+    });
+  </script>
+</html>
+```
+
+The counter changes one text node. The button and its event listener do not get replaced. The remaining JavaScript examples use the same local bundle unless specified otherwise.
+
+## Streams and subscriptions
+
+- `of(a, b, c)` creates a finite sequence. `from([a, b, c])` is the array form. Each subscriber receives the values synchronously and then completes.
+- `mutable(...initialValues)` is a live source. It replays the current batch to a new subscriber, then delivers future calls to `.next(...values)`. Each `.next()` replaces the batch; this is **not** a history buffer. Call `.close()` to complete the source.
+- `fork(source, ...operators)` derives a live branch with synchronous operators. Call `.close()` on the fork when you own its lifetime; that detaches it without closing the source.
 
 ```js
-import {of, map, mutable} from 'https://unpkg.com/fleuvejs@latest/bundle/observable.bundle.js';
+import { from, mutable, fork, filter } from "./bundle/observable.bundle.js";
+
+from(["a", "b"]).subscribe({
+  next: console.log,             // a, b
+  complete: () => console.log("done"),
+});
+
+const scores = mutable(5);
+const highScores = fork(scores, filter(n => n >= 10));
+const first = highScores.subscribe(n => console.log("first", n));
+const second = highScores.subscribe(n => console.log("second", n));
+
+scores.next(10);                 // first 10, second 10
+first.unsubscribe();
+scores.next(12);                 // second 12
+second.unsubscribe();
+highScores.close();             // scores is still open
+scores.close();
 ```
 
-## Observables, MutableObservables and ObservableForks
+`.subscribe(fn)` is shorthand for `.subscribe({ next: fn })`. An observer can also provide `error` and `complete`. The returned subscription has a `closed` flag and an idempotent `unsubscribe()`. Unsubscribing one observer doesn't close the source and does **not** call that observer's `complete`.
 
-`Observables` are objects containing an inner sequence. Their sequence is finite, and they are immutable.
-`MutableObservables` are objects containing an inner sequence too, except this one can be mutated over time. It is infinite, and can be completed with the `.close()` method.
-`ObservableFork` are objects created from either `Observable`, `MutableObservable` or `ObservableFork`:
-- they can be closed;
-- they can be potentially infinite;
-- they **cannot** be mutated;
-- they can come with pre-processing operations: when the source emits a new value, the pre-processing operations will be executed on it before being passed to the fork's subscribers.
+## Compose with one pipe
 
-## How To Use Observables
+Put operators in the order you want values to flow. No need to switch to a different call shape for async work.
 
-## Instantiate an Observable
-```ts
-const temperatures$ = of(10, 20, 13, 24);
+```js
+import { of, map, filter } from "./bundle/observable.bundle.js";
+
+of(1, 2, 3, 4)
+  .pipe(filter(n => n % 2 === 0), map(n => n * 10))
+  .subscribe(console.log); // 20, 40
 ```
 
-### Pipe the Observable
-You can create a new Observable with the `pipe` method.
+| What you want | Use | When a new input arrives |
+| --- | --- | --- |
+| Transform one value | `map(fn)` | Computes a new value synchronously |
+| Keep only the latest asynchronous task | `switchTask(task)` | Signals cancellation to the old task and ignores its stale values/errors |
+| Serialize writes without a growing queue | `exhaustLatest(task)` | Lets the active task finish, keeping only the newest waiting input |
 
-```ts
-const obs$ = of(18729);
-const sum$ = obs$.pipe(
-    map((x) => (x + '').split('')), 
-    map((numbers) => numbers.reduce((acc, curr) => acc + curr, 0))
+### Search: cancel obsolete requests
+
+This recipe assumes your app serves `GET /api/search?q=…` and returns a JSON array. For an example that doesn't need a backend, use the counter or the offline notes app.
+
+```js
+import { mutable, map, filter, switchTask } from "./bundle/observable.bundle.js";
+
+const queries = mutable();
+const counts = queries.pipe(
+  map(query => query.trim()),
+  filter(query => query.length >= 2),
+  switchTask(async (query, signal) => {
+    const response = await fetch("/api/search?q=" + encodeURIComponent(query), { signal });
+    if (!response.ok) throw new Error("Search failed: " + response.status);
+    return response.json();
+  }),
+  map(items => items.length)
 );
+
+const search = counts.subscribe({ next: console.log, error: console.error });
+queries.next("ca");
+queries.next("cat");             // cancels the "ca" request when it is still pending
+// When leaving the screen: search.unsubscribe();
 ```
 
-### Subscribe to the Observable
+Cancellation is cooperative: pass the signal to the underlying operation to stop its work. A task that ignores the signal may still run, but cannot publish an obsolete result. A current task error ends that subscription. If you want to show a recoverable error and keep listening, catch it inside the task and return a status value instead. This example filters short inputs upstream, so a short input alone doesn't cancel a task that already started.
 
-```ts
-const obs$ = of(12);
-obs$.subscribe({
-    next: (value) => console.log(value), 
-    error: (err) => console.error(err), 
-    complete: () => console.log('observable complete')
-});
+### Autosave: write A, then D
 
-const empty$ = of();
-empty$.subscribe((value) => console.log(value)); // will never execute;
+```js
+import { mutable, exhaustLatest } from "./bundle/observable.bundle.js";
 
-// This one will throw an error
-obs$.subscribe(42);
-
-// You can as well create a Subscriber object
-obs$.subscribe(subscriberOf((x) => console.log(x)));
-
-```
-
-### Unsubscribe from a stream
-
-`subscribe()` returns a subscription. Call `unsubscribe()` to stop receiving
-notifications through that subscription. Calling it more than once is safe and
-does not call the observer's `complete` callback.
-
-```ts
-const updates$ = mutable<number>();
-const subscription = updates$.subscribe((value) => console.log(value));
-updates$.next(1); // logs 1
-subscription.unsubscribe();
-updates$.next(2); // no notification
-console.log(subscription.closed); // true
-```
-
-Unsubscribing does not close the source or cancel the underlying work of a
-promise. Close a fork with `fork$.close()` to detach it from its source and
-complete its live subscribers and descendant forks, without closing the source.
-
-## How To Use MutableObservables
-
-`MutableObservable` simply extends `Observable`. All of the previous sections also apply to `MutableObservable`.
-
-### Provide new values with `next` and `compile`
-```ts
-const obs$ = mutable(0);
-obs$.next(12, 13, 14, 15, 16); // obs$ inner sequence will now be [ 12, 13, 14, 15, 16 ]
-obs$.compile(map((x) => x + 1), map((x) => x * 2)); // obs$ inner sequence will now be [ 26, 28, 30, 32, 34 ]
-```
-
-### Close a MutableObservable with `close`
-
-```ts
-const obs$ = mutable(0);
-obs$.close();
-```
-
-## How to use ObservableForks
-
-### `fork` observables
-
-```ts
-const obs$ = mutable(12);
-const forked$ = fork(obs$, filter(x => x > 15));
-forked$.subscribe(x => console.log(x)); // nothing would happen at first
-obs$.next(20); // now, 20 would be printed in the browser's console
-```
-
-### Stop a fork
-No more values will be allowed and the forks will be flagged as complete.
-
-```ts
-const obs$ = mutable(12);
-const fork1$ = fork(obs$, map(x => x * 2));
-const fork2$ = fork(obs$, filter(x => x > 100));
-
-const subscriber = subscriberOf((x) => console.log('fork1$ value', x), () => console.log('fork1 complete'));
-fork1$.subscribe(subscriber); // will display "24"
-
-fork2$.subscribe((x) => console.log('fork2$ value', x)); // will display nothing
-
-obs$.close(); // will trigger fork1$'s complete callback
-obs$.next(99); // the forks' subscribers won't be triggered
-```
-
-### Operators
-#### `of` - static
-*This operator is static: it means you cannot use it as a parameter for methods such as `pipe`, `compile` or `fork`.*
-
-This operator allows you to create an Observable from discrete values. It creates a finite Observable. Once created, the Observable is automatically complete.
-
-```ts
-const obs$ = of(12, 13, 14);
-obs$.subscribe(subscriberOf((x) => console.log(x))); // will display "12", "13", "14"
-```
-
-#### `from` - static
-*This operator is static: it means your cannot use it as a parameter for methods such as `pipe` or `compile`*
-
-This operator works just like `of`, except it will take an array as a parameter, and flatten it.
-
-#### `mutable` - static
-*This operator is static: it means your cannot use it as a parameter for methods such as `pipe` or `compile`*
-
-This operator works just like `of`, except it will return a `MutableObservable` instead of an `Observable`.
-
-#### `mutableFrom` - static
-*This operator is static: it means your cannot use it as a parameter for methods such as `pipe` or `compile`*
-
-This operator works just like `from`, except it will return a `MutableObservable` instead of an `Observable`.
-
-#### `preProcess` - static
-*This operator is static: it means your cannot use it as a parameter for methods such as `pipe` or `compile`*
-
-This operator allows you to create a MutableObservable bearing pre-processing operations. Those operations will execute every time you provide a new value to the MutableObservable.
-
-It is useful if you want to connect to a source of data, and only retrieve those that match a predicate.
-
-In the following example, we assume we want to retrieve some stats about temperatures, and we would like to only retrieve entries where the temperature is > 30°C;
-
-```ts
-const obs$ = preProcess(filter(stat => stat.temp > 30));
-
-// displayStat is an arbitrary function we would have to implement
-obs$.subscribe(stat => displayStat(stat));
-
-fetch('someUrl')
-    .then(res => res.json())
-    .then(stats => obs$.next(...stats));
-```
-
-#### `fromFunction` - static
-*This operator is static: it means your cannot use it as a parameter for methods such as `pipe` or `compile`*
-
-This operator allows you to create a special kind of Observable: it wraps a given function. Each time the function is called, all the subscribers are notified.
-You can also fork this Observable by using the `fork` operator with the `asObservable` method.
-
-```ts
-function sum(...args: number[]) {
-    return args.reduce((acc, curr) => acc + curr, 0);
-}
-
-const sum$ = fromFunction(sum);
-const fork$ = fork(sum$.asObservable(), map((x) => x * 2));
-
-fork$.subscribe({next: (res) => console.log(res)}); // this should display "8"
-```
-
-#### `map`
-
-```ts
-const obs$ = of(12);
-obs$.pipe(map(x => x * 2)).subscribe((value) => console.log(value)); // will display "24"
-```
-
-#### `switchmap`
-
-```ts
-const obs$ = of(12);
-obs$.pipe(switchmap((x) => {
-    if (x > 0) {
-        return of(0);
-    }
-}));
-```
-
-#### `switchTask`
-
-Turn source values into cancellable asynchronous tasks. Each subscription starts
-its own work. A newer value aborts the previous task, and unsubscribing aborts
-the current one. Tasks that ignore the signal may keep running, but their stale
-results and errors are discarded.
-
-```ts
-import { map, mutable, switchTask } from "fleuvejs";
-
-const queries = mutable<string>();
-const results = switchTask(async (query: string, signal) => {
-  const response = await fetch("/search?q=" + encodeURIComponent(query), { signal });
-  if (!response.ok) throw new Error("Search failed: " + response.status);
-  return response.json();
-})(queries);
-
-const subscription = results.pipe(map((items) => items.length)).subscribe({
-  next: (count) => console.log(count),
-  error: (error) => console.error(error),
-});
-
-queries.next("cat");
-queries.next("cats"); // Aborts the "cat" request.
-subscription.unsubscribe(); // Aborts the "cats" request if it is still pending.
-```
-
-`switchTask(run)(source)` takes the whole source rather than a value, so it
-doesn't go inside the synchronous `pipe`. You can still `pipe` the result.
-When the source completes, the result completes after the latest task settles.
-An upstream error or an error from the current task terminates the subscription.
-
-#### `exhaustLatest`
-
-For operations that should not overlap, such as autosave: let the current task
-finish and retain only the latest waiting input. If `A` is running and `B`,
-`C` and `D` arrive before it finishes, the operator runs `A` then `D`.
-Each subscription has its own queue. Completing the source drains the queue;
-unsubscribing drops the pending value and aborts active work that honors the
-signal. Already committed writes are not rolled back.
-
-```ts
-import { exhaustLatest, mutable } from "fleuvejs";
-
-const drafts = mutable<string>();
-const saved = exhaustLatest((draft: string) => {
-  localStorage.setItem("draft", draft);
+const drafts = mutable();
+const saving = drafts.pipe(exhaustLatest((draft) => {
+  localStorage.setItem("fleuve-draft", draft);
   return draft;
-})(drafts);
+})).subscribe({ next: draft => console.log("Saved:", draft), error: console.error });
 
-const subscription = saved.subscribe({
-  next: (draft) => console.log("Saved", draft),
-  error: (error) => console.error("Save failed", error),
-});
-drafts.next("First draft", "Intermediate draft", "Final draft");
+drafts.next("A", "B", "C", "D"); // Saves A and D for this synchronous burst.
+drafts.close();                 // Lets any started/latest waiting task finish.
+// saving.unsubscribe() would instead discard pending work.
 ```
 
-#### Functions, methods and browser storage
+Neither operator starts work until subscribed. Each subscription owns its own task(s); two subscriptions may execute the same write twice. On normal source completion both operators wait for the active task, and `exhaustLatest` drains the latest waiting input. On unsubscribe, queued input is dropped and active work receives the abort signal. A committed write is not rolled back.
 
-Use `fromFunction(fn)` for a standalone function, or `observeMethod(receiver,
-receiver.method)` if it needs its original `this`. Only calls through the
-returned wrapper are observed; the original function or object is not patched.
-A Promise-returning method still returns and emits its original Promise.
+**Compatibility:** existing `switchTask(run)(source)` and `exhaustLatest(run)(source)` calls still work. Synchronous-only `mutable.pipe(...)` retains its existing snapshot behavior; use `fork(mutableSource, ...operators)` for a live synchronous derivation. A **mixed** pipe with an async task operator stays connected to the live source. If TypeScript can't infer a later task's input, annotate its callback (for example `switchTask((query: string, signal) => ...)`). For long chains, split the chain at an already-live result if you need stronger type inference.
 
-```ts
-import { exhaustLatest, indexedDBValue, localStorageValue, observeMethod } from "fleuvejs";
+## Functions and methods
 
-const editor = {
-  prefix: "Draft: ",
-  format(text: string) { return this.prefix + text; },
-};
+Use `fromFunction(fn)` for a standalone function, or `observeMethod(receiver, receiver.method)` if it needs its original `this`. The returned wrapper remains callable, returns what the original returns, and exposes `.subscribe()`, `.pipe()` and `.asObservable()`.
+
+```js
+import { fromFunction, observeMethod, fork, map } from "./bundle/observable.bundle.js";
+
+const double = fromFunction(n => n * 2);
+const doubled = double.subscribe(console.log);
+double(4);                      // returns and emits 8
+
+const editor = { prefix: "Draft: ", format(text) { return this.prefix + text.trim(); } };
 const format = observeMethod(editor, editor.format);
-const local = localStorageValue("draft");
-format.subscribe((draft) => local.set(draft));
-local.changes.subscribe((draft) => console.log("Local draft", draft));
-format("chapter 1"); // Calls editor.format with the correct this and saves the result.
-
-// db is an already-open IDBDatabase with a "drafts" store using out-of-line keys.
-const stored = indexedDBValue<string>(db, "drafts", "current");
-const saved = exhaustLatest(async (draft: string, signal) => {
-  await stored.set(draft, signal);
-  return draft;
-})(format.asObservable());
-const saving = saved.subscribe({ error: console.error });
-format("chapter 2");
+const formatted = fork(format.asObservable(), map(text => text.length));
+const lengths = formatted.subscribe(console.log);
+format(" chapter ");            // returns "Draft: chapter"; the observer prints 14
+editor.format("direct call");    // calling the original is not observed
+lengths.unsubscribe();
+formatted.close();
+doubled.unsubscribe();
 ```
 
-The storage adapters expose `read`, `refresh`, `set`, `remove` and `changes`.
-`read` reads without emitting; `refresh` reads and emits. `changes` listens to
-this adapter's successful writes/removals and explicit refreshes, not writes
-made elsewhere or in another tab. The IndexedDB adapter emits only once its
-transaction commits. Pass the operator's signal to cancel an active transaction;
-completed writes cannot be undone. The adapter does not create, migrate, or close the database.
+The wrapper does not replace the original method. A method returning a Promise still returns and emits that Promise, not its resolved value. Use a task such as `switchTask(promise => promise)` to observe its result; this can't retroactively make the original Promise's work cancellable.
 
-#### `filter`
+## Browser storage
 
-```ts
-const obs$ = of(12, 0, -1, 100);
-const filtered$ = obs$.pipe(filter(x => x > 10));
-filtered$.subscribe((value) => console.log(value)); // will display "12" and "100"
-```
-#### `until`
+Both storage adapters expose the same small interface:
 
-```ts
-const obs$ = preProcess(until(x => x >= 10));
-obs$.subscribe((value) => console.log(value)); // will display 0, 1, ..., 9
+| Member | Behavior |
+| --- | --- |
+| `read()` | Read without emitting |
+| `refresh()` | Read and emit the current value |
+| `set(value)` | Persist, then emit the stored value |
+| `remove()` | Delete, then emit the missing value |
+| `changes` | Observable of successful changes through this adapter and explicit refreshes |
 
-for(let i = 0; i < 100; i++) {
-    obs$.next(i);
-}
-```
+`localStorageValue(key, storage?)` is synchronous and stores strings, with `null` for a missing key. Pass a compatible backend for tests or customization. The adapter does not read storage during construction.
 
-#### `asLongAs`
-```ts
-const obs$ = preProcess(asLongAs(x => x < 10));
-obs$.subscribe((value) => console.log(value)); // will display 0, 1, ..., 9
+```js
+import { localStorageValue } from "./bundle/observable.bundle.js";
 
-for(let i = 0; i < 11; i++) {
-    obs$.next(i);
-}
+const theme = localStorageValue("theme");
+const listener = theme.changes.subscribe(console.log);
+theme.refresh();                // "dark", "light", or null
+theme.set("dark");               // publishes "dark" after setItem succeeds
+theme.remove();                  // publishes null
+listener.unsubscribe();
 ```
 
-#### `ifElse`
-The `ifElse` operator is pretty useful when it comes to add branches to an Observable. it can be used either on a `pipe` or `compile` method or on a *creation operator* such as `preProcess`.
+`indexedDBValue(db, storeName, key)` is asynchronous, supports structured-cloneable values, and returns `undefined` for a missing key. Supply an **already open** database with an **out-of-line key** store (created without a `keyPath`). FleuveJS does not handle database creation, migrations or closing. Each method accepts an optional `AbortSignal` (for `set`, pass it after the value). Changes emit after transaction commit, not just request success. A pending transaction can be aborted, but a committed write cannot be undone.
 
-In the next example, we want to sort out some data and apply a different process according to each value. Values over 30 will trigger logging treatment, while others will just trigger an API call.
+`changes` is not a cross-tab listener and does not intercept external writes, even through a different adapter for the same key. Call `refresh()` if you want to publish the current value after an outside change.
 
-```ts
-const temperatures = [-15, 0, 12, 16, 30, 35, 45, -8];
-const obs$ = preProcess(
-    ifElse((x) => x > 30, 
-            [tap((x) => logError(`Unexpected value: ${x}`))], 
-            [tap((x) => saveTemp(x))])
-    );
-obs$.next(...temperatures);
+## Reactive DOM and Shadow DOM
+
+`mount(host, render, options?)` runs `render` once. Return a detached node, several detached nodes, or a `DocumentFragment`. The view attaches its nodes and owns its listeners, bindings and cleanup functions.
+
+| Helper from `ui` | Use |
+| --- | --- |
+| `element(tag, ...children)` | Create an HTML element with native nodes, strings or numbers as children |
+| `text(source, format?)` | Bind one text node. Strings are plain text, never HTML |
+| `bind(source, update, error?)` | Update a property or run a custom DOM binding, e.g. `button.disabled = value` |
+| `on(element, event, fn)` | Register a DOM listener that will be removed on unmount |
+| `cleanup(fn)` | Register disposal of a resource you own |
+
+Without options, mount uses the regular DOM. `{ shadow: true }` uses or creates an **open Shadow DOM** root. It scopes component CSS; it is not a virtual copy of the DOM. Keep static markup in the render function and put state changes in individual bindings. Updating a label won't replace the input next to it, so it doesn't steal focus.
+
+Call `view.unmount()` explicitly when leaving the screen. It is safe to call twice. It unsubscribes bindings, removes owned listeners, calls cleanup functions and removes only the view's own root nodes. It does not remove existing siblings or the shadow root itself. Use cleanup for resources created outside the helpers, such as a database connection. Removing the host by hand does not call `unmount()`.
+
+## Complete example: offline notes
+
+Save this as `notes.html` next to `demo.html` and open <http://localhost:8000/notes.html>. It needs IndexedDB but no API server. Type quickly, watch the status settle, then reload after “Saved” to see the last note. Try another tab to see that cross-tab synchronization is not automatic.
+
+```html
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Offline notes with FleuveJS</title>
+<div id="app"></div>
+<script type="module">
+  import {
+    exhaustLatest, indexedDBValue, mount, mutable,
+  } from "./bundle/observable.bundle.js";
+
+  const host = document.querySelector("#app");
+  const openNotes = () => new Promise((resolve, reject) => {
+    const request = indexedDB.open("fleuve-notes-demo", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("notes");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+
+  async function start() {
+    const db = await openNotes();
+    try {
+      const record = indexedDBValue(db, "notes", "current");
+      const initial = await record.read() ?? "";
+      const edits = mutable();                        // no write on subscribe
+      const status = mutable("Ready");
+      const saved = edits.pipe(exhaustLatest(async (text, signal) => {
+        status.next("Saving…");
+        try {
+          await record.set(text, signal);
+          return { ok: true };
+        } catch (error) {
+          if (signal.aborted) throw error;
+          return { ok: false };                       // keep listening after a failed save
+        }
+      }));
+
+      const view = mount(host, ui => {
+        const input = ui.element("textarea");
+        input.setAttribute("aria-label", "Note");
+        input.value = initial;
+        const feedback = ui.element("p", ui.text(status));
+        feedback.setAttribute("role", "status");
+
+        ui.cleanup(() => db.close());
+        ui.on(input, "input", () => edits.next(input.value));
+        ui.bind(saved, result => status.next(result.ok ? "Saved" : "Save failed"));
+
+        return ui.element("section", ui.element("h1", "Offline note"), input, feedback);
+      }, { shadow: true });
+
+      window.addEventListener("pagehide", event => {
+        if (!event.persisted) view.unmount();
+      });
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  start().catch(error => {
+    host.textContent = "Could not open notes: " + error.message;
+  });
+</script>
+</html>
 ```
 
-#### `tap`
-The `tap` operator is useful when it comes to trigger a treatment that won't affect the outcome of the `pipe` / `compile` operation.
+The textarea is created once. Its events feed a live stream, `exhaustLatest` prevents overlapping writes per subscription, and the last waiting note is saved after the active write. The status has its own text binding, so the textarea stays put. Closing the view stops its subscription and can drop a queued or still-uncommitted edit: wait for “Saved” before leaving if you need confirmation. This example uses one save subscription and one IndexedDB key.
 
-```ts
-const obs$ = of(12);
-const piped$ = obs$.pipe(tap(x => console.log(x), map(x => x * 2))); // expected to print 12
-piped$.subscribe((x) => console.log(x)); // expected to print 24
+## Operator reference
+
+These are the public value operators exported by the bundle:
+
+| Operator | Behavior |
+| --- | --- |
+| `map(fn)` | Project each value |
+| `filter(fn)` | Keep matching values |
+| `tap(fn)` | Run a side effect while passing the value on |
+| `take(n)` | Accept the first `n` values |
+| `nth(n)` | Select the 1-based `n`th value |
+| `once(predicate?)` | Select the first value, or the first matching value |
+| `until(predicate)` | Stop before the first matching value |
+| `asLongAs(predicate)` | Stop before the first non-matching value |
+| `ifElse(predicate, whenTrue, whenFalse?)` | Legacy operator-list branch; it consumes the first operation of the selected array. Prefer `map(x => predicate(x) ? a(x) : b(x))` for repeatable value branching. |
+| `switchMap(fn)` | Legacy synchronous projection to another FleuveJS observable's last available value. It is **not** async RxJS-style switching; use `switchTask` for cancellable async work. |
+
+Create a fresh `take`, `nth`, `once`, `until` or `asLongAs` instance for independent pipelines: these operators hold internal state. Don't assume every legacy operator resets its state per subscription. The two task operators manage their queue and cancellation **per subscription**.
+
+### Other useful entry points
+
+- `preProcess(...operators)` creates a mutable source that runs synchronous preprocessing on each incoming batch. `mutableSource.compile(...operators)` transforms and emits the source's current batch in place. Async task operators belong in `pipe`, not in `compile` or `preProcess`.
+- `http.get`, `http.post`, `http.put` and `http.delete` wrap browser `fetch`. Pass `RequestInit` options plus `type: "json" | "text" | "blob"` (default: JSON). Choose text for an empty response body. These helpers start immediately; unsubscribing suppresses notification rather than aborting the request. Pass a signal explicitly if you own the abort controller, or use `switchTask` with plain `fetch`.
+
+```js
+import { http } from "./bundle/observable.bundle.js";
+
+// Serve an about.txt next to your HTML page.
+const controller = new AbortController();
+const request = http.get("./about.txt", { type: "text", signal: controller.signal });
+const reading = request.subscribe({ next: console.log, error: console.error });
+// If you leave before it finishes:
+reading.unsubscribe();
+controller.abort();
 ```
 
-#### `nth`
-The `nth` operator is used to only retrieve the nth event of an `Observable`. If there are `p` events such as `p < n`, then nothing will ever be emitted. Once the nth event has been emitted, the `Observable` that has been created becomes complete.
+## Development and limitations
 
-
-```ts
-const obs$ = of(11, 12, 13, 14, 15);
-const nth$ = obs$.pipe(nth(3));
-nth$.subscribe((x) => console.log(x)); // will print 13
+```sh
+npm ci
+npm test -- --runInBand
+npm run build
 ```
 
-#### `take`
-The `take` operator is used to only retrieve a certain amount of events from an `Observable`.
-Once the number specified is reached, the newly created Observable becomes complete.
+The current source is TypeScript. The build generates JavaScript and declarations under `build/` plus the browser ES module under `bundle/`. After changing the public API, regenerate the compiled outputs along with the tests and documentation. Jest checks branches, functions and lines against the configured 90% gates.
 
-```ts
-const obs$ = of(11, 12, 13, 14, 15);
-const nth$ = obs$.pipe(take(3));
-nth$.subscribe((x) => console.log(x)); // will print 11, 12 and finally 13
-```
+The browser ESM bundle is the supported path for these examples. The legacy package entry isn't reliable when imported directly by Node without a bundler. Features use native browser APIs such as `AbortController`, Shadow DOM or IndexedDB where relevant. There is no automatic IndexedDB schema management, cross-tab state synchronization, Virtual DOM reconciliation, or SSR support in this branch.
 
-#### `once`
-The `once` operator is use to retrieve only one event from the event sequence of an `Observable`.
-It can accept a predicate function as a parameter, though it is optional.
-
-- without a predicate function, it will only consider the first event to come through, and will then return only `complete` flags;
-- with a predicate function, it will filter out any event not matching the predicate, until the first matchin event. Once it is matched, it will then only return `complete` flags.
-
-Used on a `pipe` method, it will return an `Observable` with at most one event.
-Used on a `compile` method, it will create a new sequence with at most one event. The `MutableObservable` will not be completed.
-Used on a `fork` static operator, it will create a new `ObservableFork` that will accept at most one event.
-Used on a `preProcess` static operator, it will create a new `MutableObservable` which sequences will contain at most only one event.
-
-## Next Features
-
-### For pipe / fork / compile
-- single: check there is only one event matching a predicate
-- times: check there are n events matching a predicate
-- atLeastTimes: check there are at least n events matching a predicate
-- atMostTimes: check there are at most n events matching a predicate
-- catchError: catch any error and treat it. Prevents onError to be called
-- debounce: debounces the processing of event values
-- throttle: throttles the processing of event values
-- reduce: reduces the Observable sequence to a unique value
-- min: find the min value (with or without predicate)
-- max: find the max value (with or without predicate)
-- slice: returns a section of the Observable sequence (just like the slice method of the Array prototype)
-- some: returns true if at least one event matches a predicate
-
-
-### Static
-
-#### Creation
-- compose: to compose finite and infinite Observable creators
-
-#### Asynchronous
-- websocket
-
-#### Replacement
-- replaceNth
-- replaceN
-
-### Allow to work with IndexedDB
-### Allow to work with RxJs Observables
-## Small reactive views with native DOM
-
-`mount` renders once. Bindings update the exact text node or DOM property that
-depends on a stream. No virtual DOM, templates, compiler, or global document
-access at import time. Pass `{ shadow: true }` to use the host's open Shadow
-DOM and keep the view's CSS scoped to it.
-
-```ts
-import { mount, mutable } from "fleuvejs";
-
-const count = mutable(0);
-let current = 0;
-const host = document.querySelector("#counter")!;
-const view = mount(host, (ui) => {
-  const style = ui.element("style", "button { color: rebeccapurple; }");
-  const button = ui.element("button", "Count: ", ui.text(count));
-  ui.on(button, "click", () => count.next(++current));
-  return [style, button];
-}, { shadow: true });
-
-// When removing this view:
-// view.unmount();
-```
-
-- `ui.text(source, format?)` writes plain text. Strings are never interpreted as HTML.
-- `ui.bind(source, update, error?)` can set properties such as `input.value`
-  or `button.disabled` without replacing those elements.
-- `ui.on(element, type, listener)` and `ui.cleanup(dispose)` tie events and
-  other resources to the view's lifetime. `view.unmount()` detaches those
-  listeners, unsubscribes its bindings, and removes only its own root nodes.
-- Rendering runs once per mount. If your view is removed by outside code,
-  call `unmount()` explicitly. A native shadow root itself remains attached
-  and can be reused. For now there is no keyed list reconciliation, routing, or SSR.
+[MIT license](./LICENSE).
