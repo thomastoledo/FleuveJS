@@ -5,18 +5,31 @@ import { Observable } from "../../observable/observable";
 
 type Source<T> = Pick<Observable<T>, "subscribe">;
 
-/** A cold transform: every subscriber gets its own upstream connection and task. */
-export function switchTask<T, U>(
-  run: (value: T, signal: AbortSignal) => PromiseLike<U> | U
-): (source: Source<T>) => Observable<U> {
-  return (source) => new TaskObservable<U>((observer) => {
+type Task<T, U> = (value: T, signal: AbortSignal) => PromiseLike<U> | U;
+type QueueMode = "switch" | "exhaustLatest";
+
+/** Replace the active task with the latest input. */
+export function switchTask<T, U>(run: Task<T, U>): (source: Source<T>) => Observable<U> {
+  return taskTransform(run, "switch");
+}
+
+/** Let the active task finish, retaining at most the latest waiting input. */
+export function exhaustLatest<T, U>(run: Task<T, U>): (source: Source<T>) => Observable<U> {
+  return taskTransform(run, "exhaustLatest");
+}
+
+function taskTransform<T, U>(run: Task<T, U>, mode: QueueMode) {
+  return (source: Source<T>) => new TaskObservable<U>((observer) => {
     let upstream: Subscription | undefined;
     let active: AbortController | undefined;
+    let pending: { value: T } | undefined;
     let sourceDone = false;
+    let delivering = false;
 
     const subscription = new Subscription(() => {
       const current = active;
       active = undefined;
+      pending = undefined;
       try {
         upstream?.unsubscribe();
       } finally {
@@ -25,7 +38,7 @@ export function switchTask<T, U>(
     });
 
     const finish = () => {
-      if (subscription.closed || !sourceDone || active) return;
+      if (subscription.closed || !sourceDone || active || pending || delivering) return;
       subscription.unsubscribe();
       observer.complete?.();
     };
@@ -35,44 +48,60 @@ export function switchTask<T, U>(
       if (observer.error) observer.error(failure);
       else throw failure;
     };
+    const start = (value: T) => {
+      const previous = active;
+      const current = new AbortController();
+      // Install the new identity first: an abort handler can emit reentrantly.
+      active = current;
+      previous?.abort();
+      if (active !== current || subscription.closed) return;
+
+      let result: PromiseLike<U> | U;
+      try {
+        result = run(value, current.signal);
+      } catch (failure) {
+        if (active === current) fail(failure as Error);
+        return;
+      }
+
+      void Promise.resolve(result).then(
+        (result) => {
+          if (active !== current || subscription.closed) return;
+          active = undefined;
+          delivering = true;
+          try {
+            observer.next?.(result);
+          } catch (error) {
+            subscription.unsubscribe();
+            throw error;
+          } finally {
+            delivering = false;
+          }
+
+          if (pending && !subscription.closed) {
+            const next = pending;
+            pending = undefined;
+            start(next.value);
+          }
+          finish();
+        },
+        (failure) => {
+          if (active !== current || subscription.closed) return;
+          active = undefined;
+          fail(failure);
+        }
+      );
+    };
 
     try {
       upstream = source.subscribe({
         next: (value) => {
-          if (subscription.closed) return;
-          const previous = active;
-          const current = new AbortController();
-          // Install the new identity first: an abort handler can emit reentrantly.
-          active = current;
-          previous?.abort();
-          if (active !== current || subscription.closed) return;
-
-          let result: PromiseLike<U> | U;
-          try {
-            result = run(value, current.signal);
-          } catch (failure) {
-            if (active === current) {
-              fail(failure as Error);
-            }
-            return;
+          if (subscription.closed || sourceDone) return;
+          if (mode === "exhaustLatest" && (active || delivering)) {
+            pending = { value };
+          } else {
+            start(value);
           }
-
-          void Promise.resolve(result).then(
-            (value) => {
-              if (active !== current || subscription.closed) return;
-              active = undefined;
-              try {
-                observer.next?.(value);
-              } finally {
-                finish();
-              }
-            },
-            (failure) => {
-              if (active !== current || subscription.closed) return;
-              active = undefined;
-              fail(failure);
-            }
-          );
         },
         error: fail,
         complete: () => {

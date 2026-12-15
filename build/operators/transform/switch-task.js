@@ -16,15 +16,25 @@ var __extends = (this && this.__extends) || (function () {
 import { isFunction } from "../../helpers/function.helper";
 import { isInstanceOfSubscriber, subscriberOf, Subscription } from "../../models/subscription";
 import { Observable } from "../../observable/observable";
-/** A cold transform: every subscriber gets its own upstream connection and task. */
+/** Replace the active task with the latest input. */
 export function switchTask(run) {
+    return taskTransform(run, "switch");
+}
+/** Let the active task finish, retaining at most the latest waiting input. */
+export function exhaustLatest(run) {
+    return taskTransform(run, "exhaustLatest");
+}
+function taskTransform(run, mode) {
     return function (source) { return new TaskObservable(function (observer) {
         var upstream;
         var active;
+        var pending;
         var sourceDone = false;
+        var delivering = false;
         var subscription = new Subscription(function () {
             var current = active;
             active = undefined;
+            pending = undefined;
             try {
                 upstream === null || upstream === void 0 ? void 0 : upstream.unsubscribe();
             }
@@ -34,7 +44,7 @@ export function switchTask(run) {
         });
         var finish = function () {
             var _a;
-            if (subscription.closed || !sourceDone || active)
+            if (subscription.closed || !sourceDone || active || pending || delivering)
                 return;
             subscription.unsubscribe();
             (_a = observer.complete) === null || _a === void 0 ? void 0 : _a.call(observer);
@@ -48,45 +58,63 @@ export function switchTask(run) {
             else
                 throw failure;
         };
+        var start = function (value) {
+            var previous = active;
+            var current = new AbortController();
+            // Install the new identity first: an abort handler can emit reentrantly.
+            active = current;
+            previous === null || previous === void 0 ? void 0 : previous.abort();
+            if (active !== current || subscription.closed)
+                return;
+            var result;
+            try {
+                result = run(value, current.signal);
+            }
+            catch (failure) {
+                if (active === current)
+                    fail(failure);
+                return;
+            }
+            void Promise.resolve(result).then(function (result) {
+                var _a;
+                if (active !== current || subscription.closed)
+                    return;
+                active = undefined;
+                delivering = true;
+                try {
+                    (_a = observer.next) === null || _a === void 0 ? void 0 : _a.call(observer, result);
+                }
+                catch (error) {
+                    subscription.unsubscribe();
+                    throw error;
+                }
+                finally {
+                    delivering = false;
+                }
+                if (pending && !subscription.closed) {
+                    var next = pending;
+                    pending = undefined;
+                    start(next.value);
+                }
+                finish();
+            }, function (failure) {
+                if (active !== current || subscription.closed)
+                    return;
+                active = undefined;
+                fail(failure);
+            });
+        };
         try {
             upstream = source.subscribe({
                 next: function (value) {
-                    if (subscription.closed)
+                    if (subscription.closed || sourceDone)
                         return;
-                    var previous = active;
-                    var current = new AbortController();
-                    // Install the new identity first: an abort handler can emit reentrantly.
-                    active = current;
-                    previous === null || previous === void 0 ? void 0 : previous.abort();
-                    if (active !== current || subscription.closed)
-                        return;
-                    var result;
-                    try {
-                        result = run(value, current.signal);
+                    if (mode === "exhaustLatest" && (active || delivering)) {
+                        pending = { value: value };
                     }
-                    catch (failure) {
-                        if (active === current) {
-                            fail(failure);
-                        }
-                        return;
+                    else {
+                        start(value);
                     }
-                    void Promise.resolve(result).then(function (value) {
-                        var _a;
-                        if (active !== current || subscription.closed)
-                            return;
-                        active = undefined;
-                        try {
-                            (_a = observer.next) === null || _a === void 0 ? void 0 : _a.call(observer, value);
-                        }
-                        finally {
-                            finish();
-                        }
-                    }, function (failure) {
-                        if (active !== current || subscription.closed)
-                            return;
-                        active = undefined;
-                        fail(failure);
-                    });
                 },
                 error: fail,
                 complete: function () {
