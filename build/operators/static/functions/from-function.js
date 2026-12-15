@@ -19,6 +19,7 @@ var ProxyObservable = /** @class */ (function (_super) {
     __extends(ProxyObservable, _super);
     function ProxyObservable(f) {
         var _this = _super.call(this) || this;
+        _this._isComplete = false;
         _this.proxy = Object.assign(new Proxy(f, {
             apply: function (target, thisArg, args) {
                 var res;

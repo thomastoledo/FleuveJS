@@ -16,7 +16,7 @@ var __extends = (this && this.__extends) || (function () {
 import { Observable } from "./observable";
 import { isFunction } from "../helpers/function.helper";
 import { OperationResult, OperationResultFlag, } from "../models/operator";
-import { isInstanceOfSubscriber, subscriberOf, Subscription, } from "../models/subscription";
+import { isInstanceOfSubscriber, subscriberOf, } from "../models/subscription";
 var ObservableFork = /** @class */ (function (_super) {
     __extends(ObservableFork, _super);
     function ObservableFork(sourceObs$) {
@@ -26,42 +26,56 @@ var ObservableFork = /** @class */ (function (_super) {
         }
         var _this = _super.call(this) || this;
         _this.sourceObs$ = sourceObs$;
-        _this.subscriptions = [];
-        _this.operators = [];
-        _this._isClosed = false;
+        _this.explicitlyClosed = false;
         _this.operators = operators;
-        _this._isComplete = sourceObs$._isComplete;
-        _this.sourceObs$._forks.push(_this);
-        _this.sourceObs$.subscribe({
+        _this._isComplete = false;
+        // Completion may occur synchronously, before subscribe() returns its handle.
+        var subscription = sourceObs$.subscribe({
             next: function (value) {
-                _this._subscribers
-                    .filter(function (s) { return s.next; })
-                    .forEach(function (s) {
-                    var result = _this._executeOperations(value, operators);
-                    if (!result.isFilterNotMatched() && !result.isMustStop()) {
-                        return s.next(result.value);
-                    }
+                _this._subscribers.slice().forEach(function (subscriber) {
+                    if (_this.closedForReplay || !subscriber.next ||
+                        _this._subscribers.indexOf(subscriber) < 0)
+                        return;
+                    var result = _this._executeOperations(value, _this.operators);
                     if (result.isMustStop()) {
                         _this.close();
                     }
+                    else if (!result.isFilterNotMatched()) {
+                        subscriber.next(result.value);
+                    }
                 });
             },
-            error: function (err) {
-                _this._error = err;
-                _this._subscribers
-                    .filter(function (s) { return s.error; })
-                    .forEach(function (s) { return s.error(err); });
+            error: function (error) {
+                _this._error = error;
+                var terminal = !_this.canContinueAfterError(sourceObs$);
+                if (terminal) {
+                    _this._isComplete = true;
+                    _this.detachSource();
+                }
+                try {
+                    _this._subscribers.slice().forEach(function (subscriber) { var _a; return (_a = subscriber.error) === null || _a === void 0 ? void 0 : _a.call(subscriber, error); });
+                }
+                finally {
+                    if (terminal) {
+                        _this._subscribers.slice().forEach(function (subscriber) { return subscriber.cancel(); });
+                    }
+                }
             },
-            complete: function () {
-                _this._isComplete = true;
-                _this.unsubscribe();
-                _this._subscribers
-                    .filter(function (s) { return s.complete; })
-                    .forEach(function (s) { return s.complete(); });
-            },
+            complete: function () { return _this.finish(); },
         });
+        if (_this._isComplete)
+            subscription.unsubscribe();
+        else
+            _this.sourceSubscription = subscription;
         return _this;
     }
+    Object.defineProperty(ObservableFork.prototype, "closedForReplay", {
+        get: function () {
+            return this.explicitlyClosed || !this.canReplay(this.sourceObs$);
+        },
+        enumerable: false,
+        configurable: true
+    });
     Object.defineProperty(ObservableFork.prototype, "innerSequence", {
         get: function () {
             return this.sourceObs$.innerSequence;
@@ -73,49 +87,63 @@ var ObservableFork = /** @class */ (function (_super) {
         configurable: true
     });
     ObservableFork.prototype.subscribe = function (subscriber) {
-        var _this = this;
-        if (subscriber === undefined) {
-            subscriber = subscriberOf(function () { });
-        }
+        if (subscriber === void 0) { subscriber = function () { }; }
         if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
             throw new Error("Please provide either a function or a Subscriber");
         }
-        var _subscriber = !isInstanceOfSubscriber(subscriber)
-            ? subscriberOf(subscriber)
-            : subscriber;
-        this._subscribers.push(_subscriber);
-        var newSequence = [];
-        var sourceSequence = this.sourceObs$.innerSequence; // FIXME ew
-        for (var i = 0, l = sourceSequence.length; i < l; i++) {
-            try {
-                if (sourceSequence[i].isOperationError()) {
-                    throw sourceSequence[i].error;
+        var observer = isFunction(subscriber) ? subscriberOf(subscriber) : subscriber;
+        var _a = this.registerSubscriber(observer), registered = _a.registered, subscription = _a.subscription;
+        try {
+            if (this.closedForReplay) {
+                registered.complete();
+                return subscription;
+            }
+            var newSequence = [];
+            var sourceSequence = this.innerSequence;
+            for (var _i = 0, sourceSequence_1 = sourceSequence; _i < sourceSequence_1.length; _i++) {
+                var event_1 = sourceSequence_1[_i];
+                try {
+                    if (event_1.isOperationError())
+                        throw event_1.error;
+                    var result = this._executeOperations(event_1.value, this.operators);
+                    newSequence.push(result);
+                    if (result.isMustStop())
+                        break;
                 }
-                newSequence.push(this._executeOperations(sourceSequence[i].value, this.operators));
+                catch (error) {
+                    newSequence.push(new OperationResult(event_1.value, OperationResultFlag.OperationError, error));
+                    break;
+                }
             }
-            catch (error) {
-                newSequence.push(new OperationResult(sourceSequence[i].value, OperationResultFlag.OperationError, error));
-                i = l;
-            }
+            this.executeSubscriber(newSequence, registered);
         }
-        if (this._isClosed) {
-            (_subscriber.complete && _subscriber.complete());
+        catch (error) {
+            subscription.unsubscribe();
+            throw error;
         }
-        else {
-            this.executeSubscriber(newSequence, _subscriber);
+        finally {
+            if (this._isComplete)
+                subscription.unsubscribe();
         }
-        return new Subscription(function () {
-            return (_this._subscribers = _this._subscribers.filter(function (s) { return s !== subscriber; }));
-        });
+        return subscription;
     };
     ObservableFork.prototype.close = function () {
-        this._isClosed = true;
-        this._forks.forEach(function (fork) { return fork.close(); });
-        this._subscribers.forEach(function (s) { return s.complete && s.complete(); });
-        this.unsubscribe();
+        if (this.explicitlyClosed)
+            return;
+        this.explicitlyClosed = true;
+        this.finish();
     };
-    ObservableFork.prototype.unsubscribe = function () {
-        this.subscriptions.forEach(function (s) { return s.unsubscribe(); });
+    ObservableFork.prototype.finish = function () {
+        if (this._isComplete)
+            return;
+        this._isComplete = true;
+        this.detachSource();
+        this.completeSubscribers();
+    };
+    ObservableFork.prototype.detachSource = function () {
+        var _a;
+        (_a = this.sourceSubscription) === null || _a === void 0 ? void 0 : _a.unsubscribe();
+        this.sourceSubscription = undefined;
     };
     return ObservableFork;
 }(Observable));

@@ -2,9 +2,22 @@ import { isFunction } from "../helpers/function.helper";
 var Subscription = /** @class */ (function () {
     function Subscription(_unsubscribeCallback) {
         this._unsubscribeCallback = _unsubscribeCallback;
+        this._closed = false;
     }
+    Object.defineProperty(Subscription.prototype, "closed", {
+        get: function () {
+            return this._closed;
+        },
+        enumerable: false,
+        configurable: true
+    });
     Subscription.prototype.unsubscribe = function () {
-        this._unsubscribeCallback && this._unsubscribeCallback();
+        if (this._closed)
+            return;
+        this._closed = true;
+        var callback = this._unsubscribeCallback;
+        this._unsubscribeCallback = undefined;
+        callback === null || callback === void 0 ? void 0 : callback();
     };
     return Subscription;
 }());
@@ -22,7 +35,7 @@ export function isInstanceOfSubscriber(obj) {
                 isFunction(obj[field]);
         });
     }
-    return (!isFunction(obj) &&
+    return (obj != null && !isFunction(obj) &&
         hasAtLeastOneOfTheseFieldsAsAFunction(obj, "next", "error", "complete"));
 }
 export function subscriberOf(next, error, complete) {

@@ -1,5 +1,7 @@
 export declare class Subscription {
     private _unsubscribeCallback?;
+    private _closed;
+    get closed(): boolean;
     constructor(_unsubscribeCallback?: UnsubscribeCallback | undefined);
     unsubscribe(): void;
 }

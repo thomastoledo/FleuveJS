@@ -38,11 +38,11 @@ describe("Observable", () => {
       }
     });
 
-    it("should add a subscriber to the list of subscribers", () => {
+    it("should release the subscriber after synchronous completion", () => {
       const obs$ = new Observable();
-      expect((obs$ as any)._subscribers.length).toEqual(0);
-      obs$.subscribe(() => {});
-      expect((obs$ as any)._subscribers.length).toEqual(1);
+      const subscription = obs$.subscribe(() => {});
+      expect(subscription.closed).toBe(true);
+      expect((obs$ as any)._subscribers).toHaveLength(0);
     });
 
     it("should not execute the subscriber", () => {

@@ -42,28 +42,22 @@ export class PromiseObservable<T>
     return fork(this, ...operations);
   }
 
-  subscribe(subscriber: Subscriber<T> | OnNext<T>): Subscription {
-    if (subscriber === undefined) {
-      //TODO - TTO: might be useful not to assign a default one but rather a new empty one each time
-      subscriber = subscriberOf(() => {})
-    }
-
+  subscribe(subscriber: Subscriber<T> | OnNext<T> = () => {}): Subscription {
     if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
       throw new Error("Please provide either a function or a Subscriber");
     }
 
-    let _subscriber: Subscriber<T> = !isInstanceOfSubscriber(subscriber)
-      ? subscriberOf(subscriber)
-      : subscriber;
-    this._subscribers.push(_subscriber);
+    const observer = isFunction(subscriber) ? subscriberOf(subscriber) : subscriber;
+    const { registered, subscription } = this.registerSubscriber(observer);
 
-    const handler = () => this.executeSubscriber(this.innerSequence, _subscriber);
-
-    this.promise.then(handler);
-
-    return new Subscription(
-      () =>
-        (this._subscribers = this._subscribers.filter((s) => s !== subscriber))
-    );
+    void this.promise.then(() => {
+      if (subscription.closed) return;
+      try {
+        this.executeSubscriber(this.innerSequence, registered);
+      } finally {
+        subscription.unsubscribe();
+      }
+    });
+    return subscription;
   }
 }
