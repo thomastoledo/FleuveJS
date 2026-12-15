@@ -1,10 +1,10 @@
-import { OnNext, OperationResult, OperatorFunction, Subscriber, Subscription } from "../../../models";
+import { OnNext, Subscriber, Subscription } from "../../../models";
 import { Observable } from "../../../observable/observable";
 export interface ProxyObservableFunction<T = never> {
     (...args: any): any;
     asObservable: () => ProxyObservable<T>;
     subscribe: (subscriber?: OnNext<T> | Subscriber<T> | undefined) => Subscription;
-    pipe: <U>(...operations: OperatorFunction<T, OperationResult<U>>[]) => Observable<U>;
+    pipe: Observable<T>["pipe"];
 }
 declare class ProxyObservable<T = never> extends Observable<T> implements Observable<T> {
     private proxy;
