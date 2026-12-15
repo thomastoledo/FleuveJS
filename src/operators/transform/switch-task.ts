@@ -1,25 +1,21 @@
-import { isFunction } from "../../helpers/function.helper";
-import { OperationResult, OperatorFunction } from "../../models/operator";
-import { isInstanceOfSubscriber, OnNext, Subscriber, subscriberOf, Subscription } from "../../models/subscription";
-import { Observable } from "../../observable/observable";
-
-type Source<T> = Pick<Observable<T>, "subscribe">;
+import { Subscription } from "../../models/subscription";
+import { asStreamOperator, ConnectedObservable, StreamOperator } from "../../observable/observable";
 
 type Task<T, U> = (value: T, signal: AbortSignal) => PromiseLike<U> | U;
 type QueueMode = "switch" | "exhaustLatest";
 
 /** Replace the active task with the latest input. */
-export function switchTask<T, U>(run: Task<T, U>): (source: Source<T>) => Observable<U> {
+export function switchTask<T, U>(run: Task<T, U>): StreamOperator<T, U> {
   return taskTransform(run, "switch");
 }
 
 /** Let the active task finish, retaining at most the latest waiting input. */
-export function exhaustLatest<T, U>(run: Task<T, U>): (source: Source<T>) => Observable<U> {
+export function exhaustLatest<T, U>(run: Task<T, U>): StreamOperator<T, U> {
   return taskTransform(run, "exhaustLatest");
 }
 
 function taskTransform<T, U>(run: Task<T, U>, mode: QueueMode) {
-  return (source: Source<T>) => new TaskObservable<U>((observer) => {
+  return asStreamOperator<T, U>((source) => new ConnectedObservable<U>((observer) => {
     let upstream: Subscription | undefined;
     let active: AbortController | undefined;
     let pending: { value: T } | undefined;
@@ -117,61 +113,7 @@ function taskTransform<T, U>(run: Task<T, U>, mode: QueueMode) {
     }
 
     return subscription;
-  });
+  }));
 }
 
-/** Attach only when observed, including when synchronous operators follow a task. */
-class TaskObservable<T> extends Observable<T> {
-  constructor(private readonly connect: (observer: Subscriber<T>) => Subscription) {
-    super();
-    this._isComplete = false;
-  }
-
-  subscribe(subscriber: Subscriber<T> | OnNext<T> = () => {}): Subscription {
-    if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
-      throw new Error("Please provide either a function or a Subscriber");
-    }
-    return this.connect(isFunction(subscriber) ? subscriberOf(subscriber) : subscriber);
-  }
-
-  pipe<U = any>(...operations: OperatorFunction<T, OperationResult<U>>[]): Observable<U> {
-    return new TaskObservable<U>((observer) => {
-      let upstream: Subscription | undefined;
-      const subscription = new Subscription(() => upstream?.unsubscribe());
-      const finish = () => {
-        if (subscription.closed) return;
-        subscription.unsubscribe();
-        observer.complete?.();
-      };
-      const fail = (failure: Error) => {
-        if (subscription.closed) return;
-        subscription.unsubscribe();
-        if (observer.error) observer.error(failure);
-        else throw failure;
-      };
-      try {
-        upstream = this.subscribe({
-          next: (value) => {
-            if (subscription.closed) return;
-            let result: OperationResult<U>;
-            try {
-              result = this._executeOperations<T, U>(value, operations);
-            } catch (failure) {
-              fail(failure as Error);
-              return;
-            }
-            if (result.isMustStop()) finish();
-            else if (!result.isFilterNotMatched()) observer.next?.(result.value);
-          },
-          error: fail,
-          complete: finish,
-        });
-        if (subscription.closed) upstream.unsubscribe();
-      } catch (failure) {
-        subscription.unsubscribe();
-        throw failure;
-      }
-      return subscription;
-    });
-  }
-}
+export type { PipeOperator, StreamOperator } from "../../observable/observable";
