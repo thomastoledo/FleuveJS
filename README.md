@@ -237,13 +237,17 @@ results and errors are discarded.
 import { map, mutable, switchTask } from "fleuvejs";
 
 const queries = mutable<string>();
-const results = switchTask(async (query: string, signal) => {
-  const response = await fetch("/search?q=" + encodeURIComponent(query), { signal });
-  if (!response.ok) throw new Error("Search failed: " + response.status);
-  return response.json();
-})(queries);
+const results = queries.pipe(
+  map((query) => query.trim()),
+  switchTask(async (query: string, signal) => {
+    const response = await fetch("/search?q=" + encodeURIComponent(query), { signal });
+    if (!response.ok) throw new Error("Search failed: " + response.status);
+    return response.json();
+  }),
+  map((items) => items.length)
+);
 
-const subscription = results.pipe(map((items) => items.length)).subscribe({
+const subscription = results.subscribe({
   next: (count) => console.log(count),
   error: (error) => console.error(error),
 });
@@ -253,8 +257,14 @@ queries.next("cats"); // Aborts the "cat" request.
 subscription.unsubscribe(); // Aborts the "cats" request if it is still pending.
 ```
 
-`switchTask(run)(source)` takes the whole source rather than a value, so it
-doesn't go inside the synchronous `pipe`. You can still `pipe` the result.
+Use `source.pipe(...)` to mix synchronous transforms and asynchronous tasks.
+Mixed chains subscribe lazily and listen to new values from a live source.
+On TypeScript versions that cannot infer a later task's input, annotate its
+callback argument as in the example. For long chains, split the chain into
+two `pipe` calls to retain TypeScript inference. The old
+`switchTask(run)(source)` form still works, and synchronous-only pipes keep
+their existing behavior.
+
 When the source completes, the result completes after the latest task settles.
 An upstream error or an error from the current task terminates the subscription.
 
@@ -271,10 +281,10 @@ signal. Already committed writes are not rolled back.
 import { exhaustLatest, mutable } from "fleuvejs";
 
 const drafts = mutable<string>();
-const saved = exhaustLatest((draft: string) => {
+const saved = drafts.pipe(exhaustLatest((draft) => {
   localStorage.setItem("draft", draft);
   return draft;
-})(drafts);
+}));
 
 const subscription = saved.subscribe({
   next: (draft) => console.log("Saved", draft),
@@ -305,10 +315,10 @@ format("chapter 1"); // Calls editor.format with the correct this and saves the 
 
 // db is an already-open IDBDatabase with a "drafts" store using out-of-line keys.
 const stored = indexedDBValue<string>(db, "drafts", "current");
-const saved = exhaustLatest(async (draft: string, signal) => {
+const saved = format.pipe(exhaustLatest(async (draft, signal) => {
   await stored.set(draft, signal);
   return draft;
-})(format.asObservable());
+}));
 const saving = saved.subscribe({ error: console.error });
 format("chapter 2");
 ```
