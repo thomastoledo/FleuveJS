@@ -1,9 +1,19 @@
 import { isFunction } from "../helpers/function.helper";
 export class Subscription {
+  private _closed = false;
+
+  get closed(): boolean {
+    return this._closed;
+  }
+
   constructor(private _unsubscribeCallback?: UnsubscribeCallback) {}
 
   unsubscribe(): void {
-    this._unsubscribeCallback && this._unsubscribeCallback();
+    if (this._closed) return;
+    this._closed = true;
+    const callback = this._unsubscribeCallback;
+    this._unsubscribeCallback = undefined;
+    callback?.();
   }
 }
 
@@ -32,7 +42,7 @@ export function isInstanceOfSubscriber(obj: any): obj is Subscriber {
     );
   }
   return (
-    !isFunction(obj) &&
+    obj != null && !isFunction(obj) &&
     hasAtLeastOneOfTheseFieldsAsAFunction(obj, "next", "error", "complete")
   );
 }
