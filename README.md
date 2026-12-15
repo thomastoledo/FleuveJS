@@ -435,3 +435,36 @@ Used on a `preProcess` static operator, it will create a new `MutableObservable`
 
 ### Allow to work with IndexedDB
 ### Allow to work with RxJs Observables
+## Small reactive views with native DOM
+
+`mount` renders once. Bindings update the exact text node or DOM property that
+depends on a stream. No virtual DOM, templates, compiler, or global document
+access at import time. Pass `{ shadow: true }` to use the host's open Shadow
+DOM and keep the view's CSS scoped to it.
+
+```ts
+import { mount, mutable } from "fleuvejs";
+
+const count = mutable(0);
+let current = 0;
+const host = document.querySelector("#counter")!;
+const view = mount(host, (ui) => {
+  const style = ui.element("style", "button { color: rebeccapurple; }");
+  const button = ui.element("button", "Count: ", ui.text(count));
+  ui.on(button, "click", () => count.next(++current));
+  return [style, button];
+}, { shadow: true });
+
+// When removing this view:
+// view.unmount();
+```
+
+- `ui.text(source, format?)` writes plain text. Strings are never interpreted as HTML.
+- `ui.bind(source, update, error?)` can set properties such as `input.value`
+  or `button.disabled` without replacing those elements.
+- `ui.on(element, type, listener)` and `ui.cleanup(dispose)` tie events and
+  other resources to the view's lifetime. `view.unmount()` detaches those
+  listeners, unsubscribes its bindings, and removes only its own root nodes.
+- Rendering runs once per mount. If your view is removed by outside code,
+  call `unmount()` explicitly. A native shadow root itself remains attached
+  and can be reused. For now there is no keyed list reconciliation, routing, or SSR.
