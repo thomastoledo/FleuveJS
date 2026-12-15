@@ -226,6 +226,38 @@ obs$.pipe(switchmap((x) => {
 }));
 ```
 
+#### `switchTask`
+
+Turn source values into cancellable asynchronous tasks. Each subscription starts
+its own work. A newer value aborts the previous task, and unsubscribing aborts
+the current one. Tasks that ignore the signal may keep running, but their stale
+results and errors are discarded.
+
+```ts
+import { map, mutable, switchTask } from "fleuvejs";
+
+const queries = mutable<string>();
+const results = switchTask(async (query: string, signal) => {
+  const response = await fetch("/search?q=" + encodeURIComponent(query), { signal });
+  if (!response.ok) throw new Error("Search failed: " + response.status);
+  return response.json();
+})(queries);
+
+const subscription = results.pipe(map((items) => items.length)).subscribe({
+  next: (count) => console.log(count),
+  error: (error) => console.error(error),
+});
+
+queries.next("cat");
+queries.next("cats"); // Aborts the "cat" request.
+subscription.unsubscribe(); // Aborts the "cats" request if it is still pending.
+```
+
+`switchTask(run)(source)` takes the whole source rather than a value, so it
+doesn't go inside the synchronous `pipe`. You can still `pipe` the result.
+When the source completes, the result completes after the latest task settles.
+An upstream error or an error from the current task terminates the subscription.
+
 #### `filter`
 
 ```ts
