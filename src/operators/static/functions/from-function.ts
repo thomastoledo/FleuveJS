@@ -13,6 +13,7 @@ class ProxyObservable<T = never> extends Observable<T> implements Observable<T> 
 
   private constructor(f: (...args: any) => T) {
       super();
+      this._isComplete = false;
       this.proxy = Object.assign(new Proxy(f, {
           apply: (target, thisArg, args) => {
               let res;
