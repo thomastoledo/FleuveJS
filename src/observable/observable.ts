@@ -11,17 +11,31 @@ import {
   Subscriber,
   Subscription,
 } from "../models/subscription";
-import { ObservableFork } from "./observable-fork";
 
+
+type RegisteredSubscriber<T> = Subscriber<T> & {
+  complete: () => void;
+  cancel: () => void;
+};
 
 export class Observable<T = never> {
 
   protected _innerSequence!: OperationResult<T>[];
-  protected _subscribers: Subscriber<T>[] = [];
+  protected _subscribers: RegisteredSubscriber<T>[] = [];
   protected _isComplete: boolean = true;
   protected _error!: Error;
 
-  protected _forks: ObservableFork<any>[] = [];
+  protected get closedForReplay(): boolean {
+    return false;
+  }
+
+  protected canReplay(source: Observable<any>): boolean {
+    return !source.closedForReplay;
+  }
+
+  protected canContinueAfterError(source: Observable<any>): boolean {
+    return !source._isComplete;
+  }
 
   protected get innerSequence() {
     return this._innerSequence;
@@ -67,23 +81,66 @@ export class Observable<T = never> {
   subscribe(subscriber?: OnNext<T> | Subscriber<T> | undefined): Subscription {
     if (subscriber === undefined) {
       this.executeSubscriber(this.innerSequence);
-      return new Subscription();
+      const subscription = new Subscription();
+      subscription.unsubscribe();
+      return subscription;
     }
 
     if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
       throw new Error("Please provide either a function or a Subscriber");
     }
 
-    let _subscriber: Subscriber<T> = !isInstanceOfSubscriber(subscriber)
-      ? subscriberOf(subscriber)
-      : subscriber;
-    this._subscribers.push(_subscriber);
-    this.executeSubscriber(this.innerSequence, _subscriber);
+    const observer = isFunction(subscriber) ? subscriberOf(subscriber) : subscriber;
+    const { registered, subscription } = this.registerSubscriber(observer);
 
-    return new Subscription(
-      () =>
-        (this._subscribers = this._subscribers.filter((s) => s !== subscriber))
-    );
+    try {
+      this.executeSubscriber(this.innerSequence, registered);
+    } catch (error) {
+      subscription.unsubscribe();
+      throw error;
+    } finally {
+      if (this._isComplete) subscription.unsubscribe();
+    }
+    return subscription;
+  }
+
+  protected registerSubscriber(observer: Subscriber<T>): {
+    registered: RegisteredSubscriber<T>;
+    subscription: Subscription;
+  } {
+    const { next, error, complete } = observer;
+    const registered: RegisteredSubscriber<T> = {
+      cancel: () => subscription.unsubscribe(),
+      next: next ? (value) => {
+        if (!subscription.closed) next.call(observer, value);
+      } : undefined,
+      error: error ? (failure) => {
+        if (!subscription.closed) error.call(observer, failure);
+      } : undefined,
+      complete: () => {
+        if (subscription.closed) return;
+        subscription.unsubscribe();
+        complete?.call(observer);
+      },
+    };
+    const subscription = new Subscription(() => {
+      this._subscribers = this._subscribers.filter((item) => item !== registered);
+    });
+    this._subscribers.push(registered);
+    return { registered, subscription };
+  }
+
+  protected completeSubscribers(): void {
+    // Release every registration even if an observer's complete callback throws.
+    let firstError: { value: unknown } | undefined;
+    this._subscribers.slice().forEach((subscriber) => {
+      try {
+        subscriber.complete();
+      } catch (error) {
+        if (!firstError) firstError = { value: error };
+      }
+    });
+    if (firstError) throw firstError.value;
   }
 
   protected executeSubscriber(
@@ -95,7 +152,7 @@ export class Observable<T = never> {
       if (operationResult.isOperationError()) {
         this._error = operationResult.error as Error;
         (_subscriber?.error || (() => {throw operationResult.error}))(operationResult.error as Error);
-        break;
+        return;
       }
       
       if (operationResult.isFilterNotMatched()) {

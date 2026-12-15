@@ -7,28 +7,28 @@ import {
 } from "../models/operator";
 import {
   isInstanceOfSubscriber,
-  OnComplete,
-  OnError,
   OnNext,
   Subscriber,
   subscriberOf,
   Subscription,
 } from "../models/subscription";
 
-export class ObservableFork<T>
-  extends Observable<T>
-{
-  private subscriptions: Subscription[] = [];
-  private operators: OperatorFunction<T, OperationResult<any>>[] = [];
-  private _isClosed: boolean = false;
+export class ObservableFork<T> extends Observable<T> {
+  private sourceSubscription?: Subscription;
+  private explicitlyClosed = false;
+  private operators: OperatorFunction<T, OperationResult<any>>[];
+
+  protected get closedForReplay(): boolean {
+    return this.explicitlyClosed || !this.canReplay(this.sourceObs$);
+  }
 
   protected get innerSequence(): OperationResult<T>[] {
-      return (this.sourceObs$ as any).innerSequence;
+    return (this.sourceObs$ as any).innerSequence;
   }
 
   protected set innerSequence(sequence: OperationResult<T>[]) {
     this._innerSequence = sequence;
-}
+  }
 
   constructor(
     private sourceObs$: Observable<T>,
@@ -36,102 +36,100 @@ export class ObservableFork<T>
   ) {
     super();
     this.operators = operators;
-    this._isComplete = (sourceObs$ as any)._isComplete;
-    (this.sourceObs$ as any)._forks.push(this);
-
-    this.sourceObs$.subscribe({
+    this._isComplete = false;
+    // Completion may occur synchronously, before subscribe() returns its handle.
+    const subscription = sourceObs$.subscribe({
       next: (value) => {
-        this._subscribers
-          .filter((s) => s.next)
-          .forEach((s) => {
-            const result = this._executeOperations<T, T>(value, operators);
-            if (!result.isFilterNotMatched() && !result.isMustStop()) {
-              return (s.next as OnNext<T>)(result.value);
-            }
-
-            if (result.isMustStop()) {
-              this.close();
-            }
-          });
+        this._subscribers.slice().forEach((subscriber) => {
+          if (this.closedForReplay || !subscriber.next ||
+              this._subscribers.indexOf(subscriber) < 0) return;
+          const result = this._executeOperations<T, T>(value, this.operators);
+          if (result.isMustStop()) {
+            this.close();
+          } else if (!result.isFilterNotMatched()) {
+            subscriber.next(result.value);
+          }
+        });
       },
-      error: (err) => {
-        this._error = err;
-        this._subscribers
-          .filter((s) => s.error)
-          .forEach((s) => (s.error as OnError)(err));
+      error: (error) => {
+        this._error = error;
+        const terminal = !this.canContinueAfterError(sourceObs$);
+        if (terminal) {
+          this._isComplete = true;
+          this.detachSource();
+        }
+        try {
+          this._subscribers.slice().forEach((subscriber) => subscriber.error?.(error));
+        } finally {
+          if (terminal) {
+            this._subscribers.slice().forEach((subscriber) => subscriber.cancel());
+          }
+        }
       },
-
-      complete: () => {
-        this._isComplete = true;
-        this.unsubscribe();
-        this._subscribers
-          .filter((s) => s.complete)
-          .forEach((s) => (s.complete as OnComplete)());
-      },
+      complete: () => this.finish(),
     });
+    if (this._isComplete) subscription.unsubscribe();
+    else this.sourceSubscription = subscription;
   }
 
-  subscribe(subscriber?: Subscriber<T> | OnNext<T> | undefined): Subscription {
-    if (subscriber === undefined) {
-      subscriber = subscriberOf(() => {});
-    }
-
+  subscribe(subscriber: Subscriber<T> | OnNext<T> = () => {}): Subscription {
     if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
       throw new Error("Please provide either a function or a Subscriber");
     }
 
-    let _subscriber: Subscriber<T> = !isInstanceOfSubscriber(subscriber)
-      ? subscriberOf(subscriber)
-      : subscriber;
+    const observer = isFunction(subscriber) ? subscriberOf(subscriber) : subscriber;
+    const { registered, subscription } = this.registerSubscriber(observer);
 
-    this._subscribers.push(_subscriber);
+    try {
+      if (this.closedForReplay) {
+        registered.complete();
+        return subscription;
+      }
 
-    const newSequence: OperationResult<T>[] = [];
-    const sourceSequence = (this.sourceObs$ as any).innerSequence as OperationResult<T>[]; // FIXME ew
-
-    for (let i = 0, l = sourceSequence.length; i < l; i++) {
-      try {
-        if (sourceSequence[i].isOperationError()) {
-          throw sourceSequence[i].error;
-        }
-        newSequence.push(
-          this._executeOperations(sourceSequence[i].value, this.operators)
-        );
-      } catch (error) {
-        newSequence.push(
-          new OperationResult(
-            sourceSequence[i].value,
+      const newSequence: OperationResult<T>[] = [];
+      const sourceSequence = this.innerSequence;
+      for (const event of sourceSequence) {
+        try {
+          if (event.isOperationError()) throw event.error;
+          const result = this._executeOperations(event.value, this.operators);
+          newSequence.push(result);
+          if (result.isMustStop()) break;
+        } catch (error) {
+          newSequence.push(new OperationResult(
+            event.value,
             OperationResultFlag.OperationError,
             error as Error
-          )
-        );
-        i = l;
+          ));
+          break;
+        }
       }
+
+      this.executeSubscriber(newSequence, registered);
+    } catch (error) {
+      subscription.unsubscribe();
+      throw error;
+    } finally {
+      if (this._isComplete) subscription.unsubscribe();
     }
 
-    if (this._isClosed) {
-      (_subscriber.complete && _subscriber.complete());
-    } else {
-      this.executeSubscriber(newSequence, _subscriber);
-    }
-
-
-    return new Subscription(
-      () =>
-        (this._subscribers = this._subscribers.filter(
-          (s) => s !== subscriber
-        ))
-    );
+    return subscription;
   }
 
-  close() {
-    this._isClosed = true;
-    this._forks.forEach((fork) => fork.close());
-    this._subscribers.forEach((s) => s.complete && s.complete());
-    this.unsubscribe();
+  close(): void {
+    if (this.explicitlyClosed) return;
+    this.explicitlyClosed = true;
+    this.finish();
   }
 
-  private unsubscribe() {
-    this.subscriptions.forEach((s) => s.unsubscribe());
+  private finish(): void {
+    if (this._isComplete) return;
+    this._isComplete = true;
+    this.detachSource();
+    this.completeSubscribers();
+  }
+
+  private detachSource(): void {
+    this.sourceSubscription?.unsubscribe();
+    this.sourceSubscription = undefined;
   }
 }

@@ -3,7 +3,6 @@ import { of } from "../operators/static/creation/of";
 import { ObservableFork } from "./observable-fork";
 import { fail } from "../helpers/function.helper";
 import { Observable } from "./observable";
-import { Subscription } from "../models/subscription";
 import { promisify } from "util";
 import { PromiseObservable } from "./promise-observable";
 import { doesNotMatch } from "assert";
@@ -196,14 +195,11 @@ describe("ObservableFork", () => {
     });
   });
 
-  describe('unsubscribe', () => {
-    it('should call every unsubscribe method of subscriptions', () => {
-      const forked$ = fork(of());
-      const subscription = new Subscription();
-      const unsubscribeSpy = jest.spyOn(subscription, 'unsubscribe');
-      (forked$ as any).subscriptions.push(subscription);
-      (forked$ as any).unsubscribe();
-      expect(unsubscribeSpy).toHaveBeenNthCalledWith(1);
-    });
+  it("releases the parent registration when a fork is closed", () => {
+    const source = mutable<number>();
+    const child = fork(source);
+    expect((source as any)._subscribers).toHaveLength(1);
+    child.close();
+    expect((source as any)._subscribers).toHaveLength(0);
   });
 });

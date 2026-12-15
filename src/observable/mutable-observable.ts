@@ -3,7 +3,7 @@ import {
   OperationResult,
   OperationResultFlag,
 } from "../models/operator";
-import { OnComplete, OnNext, Subscriber, Subscription } from "../models/subscription";
+import { Subscriber } from "../models/subscription";
 import { Observable } from "./observable";
 
 export class MutableObservable<T = never>
@@ -22,11 +22,7 @@ export class MutableObservable<T = never>
     }
 
     this._isComplete = true;
-    this._subscribers
-      .filter((s) => s.complete)
-      .forEach((s) => {
-        (s.complete as OnComplete)();
-      });
+    this.completeSubscribers();
 
     return this;
   }
