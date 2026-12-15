@@ -41,11 +41,7 @@ var MutableObservable = /** @class */ (function (_super) {
             return this;
         }
         this._isComplete = true;
-        this._subscribers
-            .filter(function (s) { return s.complete; })
-            .forEach(function (s) {
-            s.complete();
-        });
+        this.completeSubscribers();
         return this;
     };
     /**

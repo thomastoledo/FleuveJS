@@ -18,9 +18,21 @@ var Observable = /** @class */ (function () {
         }
         this._subscribers = [];
         this._isComplete = true;
-        this._forks = [];
         this.innerSequence = initialSequence.map(function (value) { return new OperationResult(value); });
     }
+    Object.defineProperty(Observable.prototype, "closedForReplay", {
+        get: function () {
+            return false;
+        },
+        enumerable: false,
+        configurable: true
+    });
+    Observable.prototype.canReplay = function (source) {
+        return !source.closedForReplay;
+    };
+    Observable.prototype.canContinueAfterError = function (source) {
+        return !source._isComplete;
+    };
     Object.defineProperty(Observable.prototype, "innerSequence", {
         get: function () {
             return this._innerSequence;
@@ -55,22 +67,70 @@ var Observable = /** @class */ (function () {
         return obs$;
     };
     Observable.prototype.subscribe = function (subscriber) {
-        var _this = this;
         if (subscriber === undefined) {
             this.executeSubscriber(this.innerSequence);
-            return new Subscription();
+            var subscription_1 = new Subscription();
+            subscription_1.unsubscribe();
+            return subscription_1;
         }
         if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
             throw new Error("Please provide either a function or a Subscriber");
         }
-        var _subscriber = !isInstanceOfSubscriber(subscriber)
-            ? subscriberOf(subscriber)
-            : subscriber;
-        this._subscribers.push(_subscriber);
-        this.executeSubscriber(this.innerSequence, _subscriber);
-        return new Subscription(function () {
-            return (_this._subscribers = _this._subscribers.filter(function (s) { return s !== subscriber; }));
+        var observer = isFunction(subscriber) ? subscriberOf(subscriber) : subscriber;
+        var _a = this.registerSubscriber(observer), registered = _a.registered, subscription = _a.subscription;
+        try {
+            this.executeSubscriber(this.innerSequence, registered);
+        }
+        catch (error) {
+            subscription.unsubscribe();
+            throw error;
+        }
+        finally {
+            if (this._isComplete)
+                subscription.unsubscribe();
+        }
+        return subscription;
+    };
+    Observable.prototype.registerSubscriber = function (observer) {
+        var _this = this;
+        var next = observer.next, error = observer.error, complete = observer.complete;
+        var registered = {
+            cancel: function () { return subscription.unsubscribe(); },
+            next: next ? function (value) {
+                if (!subscription.closed)
+                    next.call(observer, value);
+            } : undefined,
+            error: error ? function (failure) {
+                if (!subscription.closed)
+                    error.call(observer, failure);
+            } : undefined,
+            complete: function () {
+                if (subscription.closed)
+                    return;
+                subscription.unsubscribe();
+                complete === null || complete === void 0 ? void 0 : complete.call(observer);
+            },
+        };
+        var subscription = new Subscription(function () {
+            _this._subscribers = _this._subscribers.filter(function (item) { return item !== registered; });
         });
+        this._subscribers.push(registered);
+        return { registered: registered, subscription: subscription };
+    };
+    Observable.prototype.completeSubscribers = function () {
+        // Release every registration even if an observer's complete callback throws.
+        var firstError;
+        this._subscribers.slice().forEach(function (subscriber) {
+            try {
+                subscriber.complete();
+            }
+            catch (error) {
+                if (!firstError)
+                    firstError = { value: error };
+            }
+        });
+        if (firstError)
+            throw firstError.value;
     };
     Observable.prototype.executeSubscriber = function (sequence, _subscriber) {
         var _loop_1 = function (i, l) {
@@ -78,7 +138,7 @@ var Observable = /** @class */ (function () {
             if (operationResult.isOperationError()) {
                 this_1._error = operationResult.error;
                 ((_subscriber === null || _subscriber === void 0 ? void 0 : _subscriber.error) || (function () { throw operationResult.error; }))(operationResult.error);
-                return "break";
+                return { value: void 0 };
             }
             if (operationResult.isFilterNotMatched()) {
                 return "continue";
@@ -91,6 +151,8 @@ var Observable = /** @class */ (function () {
         var this_1 = this;
         for (var i = 0, l = sequence.length; i < l; i++) {
             var state_1 = _loop_1(i, l);
+            if (typeof state_1 === "object")
+                return state_1.value;
             if (state_1 === "break")
                 break;
         }

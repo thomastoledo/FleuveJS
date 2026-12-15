@@ -23,7 +23,7 @@ var __spreadArray = (this && this.__spreadArray) || function (to, from, pack) {
     return to.concat(ar || Array.prototype.slice.call(from));
 };
 import { isFunction } from "../helpers/function.helper";
-import { isInstanceOfSubscriber, subscriberOf, Subscription, } from "../models";
+import { isInstanceOfSubscriber, subscriberOf, } from "../models";
 import { OperationResult, OperationResultFlag, } from "../models/operator";
 import { fork } from "../operators";
 import { Observable } from "./observable";
@@ -49,22 +49,23 @@ var PromiseObservable = /** @class */ (function (_super) {
     };
     PromiseObservable.prototype.subscribe = function (subscriber) {
         var _this = this;
-        if (subscriber === undefined) {
-            //TODO - TTO: might be useful not to assign a default one but rather a new empty one each time
-            subscriber = subscriberOf(function () { });
-        }
+        if (subscriber === void 0) { subscriber = function () { }; }
         if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
             throw new Error("Please provide either a function or a Subscriber");
         }
-        var _subscriber = !isInstanceOfSubscriber(subscriber)
-            ? subscriberOf(subscriber)
-            : subscriber;
-        this._subscribers.push(_subscriber);
-        var handler = function () { return _this.executeSubscriber(_this.innerSequence, _subscriber); };
-        this.promise.then(handler);
-        return new Subscription(function () {
-            return (_this._subscribers = _this._subscribers.filter(function (s) { return s !== subscriber; }));
+        var observer = isFunction(subscriber) ? subscriberOf(subscriber) : subscriber;
+        var _a = this.registerSubscriber(observer), registered = _a.registered, subscription = _a.subscription;
+        void this.promise.then(function () {
+            if (subscription.closed)
+                return;
+            try {
+                _this.executeSubscriber(_this.innerSequence, registered);
+            }
+            finally {
+                subscription.unsubscribe();
+            }
         });
+        return subscription;
     };
     return PromiseObservable;
 }(Observable));
