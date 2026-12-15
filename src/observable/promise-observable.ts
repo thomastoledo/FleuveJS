@@ -36,7 +36,7 @@ export class PromiseObservable<T>
       });
   }
 
-  pipe<U = any>(
+  protected pipeValues<U = any>(
     ...operations: OperatorFunction<T, OperationResult<U>>[]
   ): Observable<U> {
     return fork(this, ...operations);

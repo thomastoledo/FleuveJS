@@ -13,6 +13,27 @@ import {
 } from "../models/subscription";
 
 
+const streamOperator = Symbol("FleuveJS stream operator");
+
+type StreamTransform<T, U> = (source: Pick<Observable<T>, "subscribe">) => Observable<U>;
+type StreamStage<T, U> = { readonly [streamOperator]: StreamTransform<T, U> };
+
+export type StreamOperator<T, U> = StreamTransform<T, U> & StreamStage<T, U>;
+
+// Use the tagged shape, not its call signature, for contextual typing. This
+// makes value callbacks receive T, never T & Observable<T>.
+export type PipeOperator<T, U> = OperatorFunction<T, OperationResult<U>> | StreamStage<T, U>;
+
+export function asStreamOperator<T, U>(operation: StreamTransform<T, U>): StreamOperator<T, U> {
+  return Object.assign(operation, { [streamOperator]: operation });
+}
+
+function isStreamOperator(operation: PipeOperator<any, any>): operation is StreamStage<any, any> {
+  return typeof (operation as StreamStage<any, any>)[streamOperator] === "function";
+}
+
+type FromPrevious<T> = [T][T extends any ? 0 : never];
+
 type RegisteredSubscriber<T> = Subscriber<T> & {
   complete: () => void;
   cancel: () => void;
@@ -51,7 +72,50 @@ export class Observable<T = never> {
     );
   }
 
-  pipe<U = any>(
+  pipe(): Observable<T>;
+  pipe<A>(a: PipeOperator<T, A>): Observable<A>;
+  pipe<A, B>(a: PipeOperator<T, A>, b: PipeOperator<FromPrevious<A>, B>): Observable<B>;
+  pipe<A, B, C>(a: PipeOperator<T, A>, b: PipeOperator<FromPrevious<A>, B>, c: PipeOperator<FromPrevious<B>, C>): Observable<C>;
+  pipe<A, B, C, D>(
+    a: PipeOperator<T, A>, b: PipeOperator<FromPrevious<A>, B>, c: PipeOperator<FromPrevious<B>, C>, d: PipeOperator<FromPrevious<C>, D>
+  ): Observable<D>;
+  pipe<A, B, C, D, E>(
+    a: PipeOperator<T, A>, b: PipeOperator<FromPrevious<A>, B>, c: PipeOperator<FromPrevious<B>, C>, d: PipeOperator<FromPrevious<C>, D>,
+    e: PipeOperator<FromPrevious<D>, E>
+  ): Observable<E>;
+  pipe<A, B, C, D, E, F>(
+    a: PipeOperator<T, A>, b: PipeOperator<FromPrevious<A>, B>, c: PipeOperator<FromPrevious<B>, C>, d: PipeOperator<FromPrevious<C>, D>,
+    e: PipeOperator<FromPrevious<D>, E>, f: PipeOperator<FromPrevious<E>, F>
+  ): Observable<F>;
+  pipe<U = any>(...operations: OperatorFunction<T, OperationResult<U>>[]): Observable<U>;
+  pipe(
+    a: PipeOperator<T, any>, b: PipeOperator<any, any>, c: PipeOperator<any, any>, d: PipeOperator<any, any>,
+    e: PipeOperator<any, any>, f: PipeOperator<any, any>, g: PipeOperator<any, any>,
+    ...rest: PipeOperator<any, any>[]
+  ): Observable<any>;
+  pipe(...operations: PipeOperator<any, any>[]): Observable<any> {
+    if (!operations.some(isStreamOperator)) {
+      return this.pipeValues(...operations as OperatorFunction<T, OperationResult<any>>[]);
+    }
+
+    // Synchronous-only pipelines keep their legacy behavior. A mixed pipeline
+    // stays connected to the live source, including its initial value(s).
+    let current: Observable<any> = new ConnectedObservable<T>((observer) => this.subscribe(observer));
+    let values: OperatorFunction<any, OperationResult<any>>[] = [];
+
+    for (const operation of operations) {
+      if (isStreamOperator(operation)) {
+        if (values.length) current = current.pipeValues(...values);
+        current = operation[streamOperator](current);
+        values = [];
+      } else {
+        values.push(operation);
+      }
+    }
+    return values.length ? current.pipeValues(...values) : current;
+  }
+
+  protected pipeValues<U = any>(
     ...operations: OperatorFunction<T, OperationResult<U>>[]
   ): Observable<U> {
     const obs$ = new Observable<U>();
@@ -204,5 +268,61 @@ export class Observable<T = never> {
       >[])
     );
     return computedValue;
+  }
+}
+
+/** Attach only when observed, including when synchronous operators follow a task. */
+export class ConnectedObservable<T> extends Observable<T> {
+  constructor(private readonly connect: (observer: Subscriber<T>) => Subscription) {
+    super();
+    this._isComplete = false;
+  }
+
+  subscribe(subscriber: Subscriber<T> | OnNext<T> = () => {}): Subscription {
+    if (!isFunction(subscriber) && !isInstanceOfSubscriber(subscriber)) {
+      throw new Error("Please provide either a function or a Subscriber");
+    }
+    return this.connect(isFunction(subscriber) ? subscriberOf(subscriber) : subscriber);
+  }
+
+  protected pipeValues<U = any>(...operations: OperatorFunction<T, OperationResult<U>>[]): Observable<U> {
+    return new ConnectedObservable<U>((observer) => {
+      let upstream: Subscription | undefined;
+      const subscription = new Subscription(() => upstream?.unsubscribe());
+      const finish = () => {
+        if (subscription.closed) return;
+        subscription.unsubscribe();
+        observer.complete?.();
+      };
+      const fail = (failure: Error) => {
+        if (subscription.closed) return;
+        subscription.unsubscribe();
+        if (observer.error) observer.error(failure);
+        else throw failure;
+      };
+      try {
+        upstream = this.subscribe({
+          next: (value) => {
+            if (subscription.closed) return;
+            let result: OperationResult<U>;
+            try {
+              result = this._executeOperations<T, U>(value, operations);
+            } catch (failure) {
+              fail(failure as Error);
+              return;
+            }
+            if (result.isMustStop()) finish();
+            else if (!result.isFilterNotMatched()) observer.next?.(result.value);
+          },
+          error: fail,
+          complete: finish,
+        });
+        if (subscription.closed) upstream.unsubscribe();
+      } catch (failure) {
+        subscription.unsubscribe();
+        throw failure;
+      }
+      return subscription;
+    });
   }
 }
